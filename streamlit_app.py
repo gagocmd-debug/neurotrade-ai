@@ -3,11 +3,12 @@ import os
 import requests
 import pandas as pd
 import streamlit as st
+from datetime import datetime, date
 
 # ==========================================
-# NEUROTRADE AI 2.1
-# White Trading Dashboard
-# Paper Trading Only
+# NEUROTRADE AI 3.0
+# Automated Paper Trading
+# NO REAL MONEY ORDERS
 # ==========================================
 
 st.set_page_config(
@@ -16,79 +17,43 @@ st.set_page_config(
     layout="wide"
 )
 
-# ==========================================
-# WHITE DESIGN
-# ==========================================
-
+# ---------- WHITE DESIGN ----------
 st.markdown("""
 <style>
 .stApp {
-    background: #ffffff !important;
-    color: #172033 !important;
+    background: #ffffff;
+    color: #172033;
 }
-
-[data-testid="stHeader"] {
-    background: #ffffff !important;
-}
-
 [data-testid="stSidebar"] {
-    background: #f5f7fb !important;
-    border-right: 1px solid #e5eaf1;
+    background: #f4f7fb;
 }
-
 [data-testid="stMetric"] {
-    background: #f5f8fc;
-    border: 1px solid #e2e8f0;
-    padding: 18px;
+    background: #f4f7fb;
+    border: 1px solid #e3eaf2;
+    padding: 15px;
     border-radius: 12px;
 }
-
 h1, h2, h3, p, label {
-    color: #172033 !important;
+    color: #172033;
 }
-
-.stButton > button {
+.stButton button {
     background: #1769e0;
     color: white;
+    border-radius: 8px;
     border: none;
-    border-radius: 9px;
     font-weight: 600;
-}
-
-.stButton > button:hover {
-    background: #1054b8;
-    color: white;
-    border: none;
-}
-
-div[data-baseweb="select"] {
-    background: white;
-}
-
-[data-testid="stAlert"] {
-    border-radius: 10px;
-}
-
-hr {
-    border-color: #e5eaf1;
 }
 </style>
 """, unsafe_allow_html=True)
 
-# ==========================================
-# API KEY
-# ==========================================
-
+# ---------- API KEY ----------
 try:
     API_KEY = st.secrets["TWELVE_DATA_API_KEY"]
 except Exception:
     API_KEY = os.getenv("TWELVE_DATA_API_KEY", "")
 
-# ==========================================
-# WATCHLIST
-# ==========================================
-
-symbols = {
+# ---------- STOCKS ----------
+STOCKS = {
     "Apple": ("AAPL", "USD"),
     "NVIDIA": ("NVDA", "USD"),
     "Microsoft": ("MSFT", "USD"),
@@ -101,59 +66,96 @@ symbols = {
     "Mercedes-Benz": ("MBG:XETR", "EUR")
 }
 
-# ==========================================
-# SIDEBAR
-# ==========================================
+# ---------- SESSION STATE ----------
+defaults = {
+    "capital": 2000.0,
+    "position": None,
+    "history": [],
+    "bot_active": False,
+    "daily_pnl": 0.0,
+    "daily_trades": 0,
+    "daily_date": str(date.today()),
+    "last_processed_candle": None,
+    "message": "System bereit."
+}
 
-st.sidebar.title("⚙️ Einstellungen")
+for key, value in defaults.items():
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+if st.session_state.daily_date != str(date.today()):
+    st.session_state.daily_date = str(date.today())
+    st.session_state.daily_pnl = 0.0
+    st.session_state.daily_trades = 0
+
+# ---------- SIDEBAR ----------
+st.sidebar.title("⚙️ Bot-Einstellungen")
 
 stock_name = st.sidebar.selectbox(
-    "Aktie auswählen",
-    list(symbols.keys())
+    "Aktie",
+    list(STOCKS.keys())
 )
 
-symbol, currency = symbols[stock_name]
+symbol, currency = STOCKS[stock_name]
 
 interval = st.sidebar.selectbox(
-    "Zeitintervall",
+    "Zeitrahmen",
     ["5min", "15min", "30min", "1h"]
 )
 
-capital = st.sidebar.number_input(
-    "Virtuelles Startkapital (€)",
-    min_value=100,
-    max_value=100000,
-    value=2000,
-    step=100
+st.sidebar.divider()
+st.sidebar.subheader("Risikomanagement")
+
+risk_percent = st.sidebar.slider(
+    "Risiko pro Trade (%)",
+    0.1, 1.0, 0.5, 0.1
+)
+
+stop_percent = st.sidebar.slider(
+    "Stop-Loss (%)",
+    0.5, 3.0, 1.0, 0.5
+)
+
+target_percent = st.sidebar.slider(
+    "Take-Profit (%)",
+    0.5, 6.0, 2.0, 0.5
+)
+
+max_daily_loss = st.sidebar.number_input(
+    "Maximaler Tagesverlust (Kontoeinheiten)",
+    min_value=5.0,
+    max_value=200.0,
+    value=15.0,
+    step=5.0
+)
+
+max_daily_trades = st.sidebar.number_input(
+    "Maximale Trades pro Tag",
+    min_value=1,
+    max_value=20,
+    value=3
 )
 
 st.sidebar.divider()
+st.sidebar.metric(
+    "Virtuelles Startkapital",
+    f"{st.session_state.capital:.2f}"
+)
 
-st.sidebar.caption("NEUROTRADE AI")
-st.sidebar.caption("Version 2.1 · Paper Trading")
-
-# ==========================================
-# MARKET DATA
-# ==========================================
-
+# ---------- MARKET DATA ----------
 @st.cache_data(ttl=60)
 def get_data(symbol, interval, api_key):
-
     if not api_key:
-        raise ValueError("API-Key fehlt in den App-Secrets.")
-
-    url = "https://api.twelvedata.com/time_series"
-
-    params = {
-        "symbol": symbol,
-        "interval": interval,
-        "outputsize": 200,
-        "apikey": api_key
-    }
+        raise ValueError("API-Key fehlt in Streamlit Secrets.")
 
     response = requests.get(
-        url,
-        params=params,
+        "https://api.twelvedata.com/time_series",
+        params={
+            "symbol": symbol,
+            "interval": interval,
+            "outputsize": 200,
+            "apikey": api_key
+        },
         timeout=25
     )
 
@@ -168,59 +170,41 @@ def get_data(symbol, interval, api_key):
     df = pd.DataFrame(result["values"])
 
     for col in ["open", "high", "low", "close"]:
-        df[col] = pd.to_numeric(
-            df[col], errors="coerce"
-        )
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    if "volume" in df.columns:
-        df["volume"] = pd.to_numeric(
-            df["volume"], errors="coerce"
-        ).fillna(0)
-    else:
-        df["volume"] = 0
+    df["volume"] = pd.to_numeric(
+        df.get("volume", 0), errors="coerce"
+    ).fillna(0)
 
-    df["datetime"] = pd.to_datetime(
-        df["datetime"]
+    df["datetime"] = pd.to_datetime(df["datetime"])
+
+    return (
+        df.sort_values("datetime")
+        .dropna(subset=["close"])
+        .reset_index(drop=True)
     )
 
-    df = df.sort_values(
-        "datetime"
-    ).reset_index(drop=True)
-
-    return df.dropna(
-        subset=["open", "high", "low", "close"]
-    )
-
-# ==========================================
-# TECHNICAL INDICATORS
-# ==========================================
-
-def calculate_indicators(df):
-
+# ---------- INDICATORS ----------
+def analyze(df):
     df = df.copy()
 
-    df["EMA 9"] = df["close"].ewm(
-        span=9,
-        adjust=False
+    df["EMA9"] = df["close"].ewm(
+        span=9, adjust=False
     ).mean()
 
-    df["EMA 21"] = df["close"].ewm(
-        span=21,
-        adjust=False
+    df["EMA21"] = df["close"].ewm(
+        span=21, adjust=False
     ).mean()
 
-    typical_price = (
-        df["high"] +
-        df["low"] +
-        df["close"]
+    typical = (
+        df["high"] + df["low"] + df["close"]
     ) / 3
 
     volume = df["volume"]
-
     cumulative_volume = volume.cumsum()
 
     df["VWAP"] = (
-        (typical_price * volume).cumsum()
+        (typical * volume).cumsum()
         / cumulative_volume.replace(0, float("nan"))
     )
 
@@ -228,315 +212,260 @@ def calculate_indicators(df):
 
     return df
 
-# ==========================================
-# SIGNAL ENGINE
-# ==========================================
-
-def calculate_signal(row):
-
-    if pd.isna(row["VWAP"]):
+def get_signal(row):
+    if pd.isna(row["VWAP"]) or pd.isna(row["Momentum"]):
         return "DATEN FEHLEN"
 
     if (
-        row["EMA 9"] > row["EMA 21"]
+        row["EMA9"] > row["EMA21"]
         and row["close"] > row["VWAP"]
         and row["Momentum"] > 0
     ):
-        return "KAUFKANDIDAT"
+        return "BUY"
 
     if (
-        row["EMA 9"] < row["EMA 21"]
+        row["EMA9"] < row["EMA21"]
         and row["close"] < row["VWAP"]
         and row["Momentum"] < 0
     ):
-        return "ABWÄRTSTREND"
+        return "SELL"
 
-    return "ABWARTEN"
+    return "WAIT"
 
-# ==========================================
-# SESSION STATE
-# ==========================================
+# ---------- POSITION MANAGEMENT ----------
+def close_position(price, reason):
+    pos = st.session_state.position
 
-if "position" not in st.session_state:
+    if pos is None:
+        return
+
+    result = (price - pos["entry"]) * pos["quantity"]
+
+    st.session_state.history.append({
+        "Zeit": str(datetime.now()),
+        "Aktie": pos["symbol"],
+        "Einstieg": round(pos["entry"], 4),
+        "Ausstieg": round(price, 4),
+        "Stück": round(pos["quantity"], 6),
+        "Ergebnis": round(result, 2),
+        "Grund": reason
+    })
+
+    st.session_state.capital += result
+    st.session_state.daily_pnl += result
     st.session_state.position = None
+    st.session_state.message = (
+        f"Position geschlossen: {reason}. "
+        f"Ergebnis: {result:+.2f}"
+    )
 
-if "history" not in st.session_state:
-    st.session_state.history = []
+def open_position(price, current_symbol):
+    if st.session_state.position is not None:
+        return False
 
-if "realized_pnl" not in st.session_state:
-    st.session_state.realized_pnl = 0.0
+    if st.session_state.daily_pnl <= -max_daily_loss:
+        st.session_state.message = "Tagesverlustlimit erreicht."
+        return False
 
-# ==========================================
-# HEADER
-# ==========================================
+    if st.session_state.daily_trades >= max_daily_trades:
+        st.session_state.message = "Tageslimit für Trades erreicht."
+        return False
 
+    risk_amount = st.session_state.capital * risk_percent / 100
+
+    stop_distance = price * stop_percent / 100
+
+    if stop_distance <= 0:
+        return False
+
+    quantity = risk_amount / stop_distance
+
+    # Positionsgröße auf 25 % des virtuellen Kontos begrenzen
+    max_quantity = (
+        st.session_state.capital * 0.25 / price
+    )
+
+    quantity = min(quantity, max_quantity)
+
+    if quantity <= 0:
+        return False
+
+    st.session_state.position = {
+        "symbol": current_symbol,
+        "entry": price,
+        "quantity": quantity,
+        "stop": price * (1 - stop_percent / 100),
+        "target": price * (1 + target_percent / 100)
+    }
+
+    st.session_state.daily_trades += 1
+    st.session_state.message = (
+        f"Virtuelle Position eröffnet: {current_symbol}"
+    )
+
+    return True
+
+# ---------- HEADER ----------
 st.title("🧠 NEUROTRADE AI")
-
-st.caption(
-    "Professional Stock Analysis · "
-    "US Markets · German Markets · Paper Trading"
-)
-
+st.caption("Version 3.0 · Automated Paper Trading")
 st.divider()
 
-# ==========================================
-# DATA LOADING
-# ==========================================
+# ---------- BOT CONTROLS ----------
+c1, c2, c3 = st.columns(3)
 
-col_title, col_refresh = st.columns([4, 1])
+c1.metric(
+    "Kontostand",
+    f"{st.session_state.capital:.2f}"
+)
 
-with col_title:
-    st.subheader(
-        f"📊 {stock_name} ({symbol})"
-    )
+c2.metric(
+    "Tagesergebnis",
+    f"{st.session_state.daily_pnl:+.2f}"
+)
 
-with col_refresh:
-    refresh = st.button(
-        "🔄 Aktualisieren",
-        use_container_width=True
-    )
+c3.metric(
+    "Trades heute",
+    f"{st.session_state.daily_trades}/{max_daily_trades}"
+)
 
-if refresh:
+st.subheader("🤖 Trading Bot")
+
+st.warning(
+    "Ausschließlich virtuelle Trades. "
+    "Kein Broker und keine Echtgeldorders."
+)
+
+st.session_state.bot_active = st.toggle(
+    "Automatische Paper-Trading-Signale aktivieren",
+    value=st.session_state.bot_active
+)
+
+st.caption(
+    "Bei aktivem Bot wird bei einem neuen Datenstand "
+    "ein BUY-Signal automatisch virtuell ausgeführt. "
+    "Die App läuft nicht dauerhaft im Hintergrund."
+)
+
+# ---------- LOAD DATA ----------
+if st.button("🔄 Marktdaten laden / aktualisieren"):
     st.cache_data.clear()
 
-# ==========================================
-# MAIN DASHBOARD
-# ==========================================
-
 try:
+    df = get_data(symbol, interval, API_KEY)
 
-    df = get_data(
-        symbol,
-        interval,
-        API_KEY
-    )
-
-    df = calculate_indicators(df)
-
-    if len(df) < 22:
-        st.warning(
-            "Es sind noch zu wenige Kursdaten "
-            "für die vollständige Analyse vorhanden."
-        )
+    if len(df) < 30:
+        st.warning("Noch nicht genügend Kursdaten.")
     else:
-
+        df = analyze(df)
         latest = df.iloc[-1]
 
         price = float(latest["close"])
-        ema9 = float(latest["EMA 9"])
-        ema21 = float(latest["EMA 21"])
+        signal = get_signal(latest)
+        candle_id = str(latest["datetime"])
 
-        vwap = latest["VWAP"]
-        momentum = latest["Momentum"]
+        # AUTOMATIC STOP / TARGET CHECK
+        pos = st.session_state.position
 
-        signal = calculate_signal(latest)
+        if pos and pos["symbol"] == symbol:
+            if price <= pos["stop"]:
+                close_position(pos["stop"], "Stop-Loss")
 
-        # ==================================
-        # METRICS
-        # ==================================
+            elif price >= pos["target"]:
+                close_position(pos["target"], "Take-Profit")
 
-        st.subheader("Marktübersicht")
+            elif signal == "SELL":
+                close_position(price, "Verkaufssignal")
 
-        c1, c2, c3, c4 = st.columns(4)
+        # AUTOMATIC PAPER ENTRY
+        if (
+            st.session_state.bot_active
+            and signal == "BUY"
+            and st.session_state.position is None
+            and st.session_state.last_processed_candle != candle_id
+        ):
+            opened = open_position(price, symbol)
 
-        c1.metric(
-            "Letzter Kurs",
-            f"{price:.2f} {currency}"
-        )
+            if opened:
+                st.session_state.message = (
+                    "Automatischer virtueller Einstieg ausgelöst."
+                )
 
-        c2.metric(
-            "EMA 9",
-            f"{ema9:.2f}"
-        )
+        st.session_state.last_processed_candle = candle_id
 
-        c3.metric(
-            "EMA 21",
-            f"{ema21:.2f}"
-        )
+        # ---------- MARKET DASHBOARD ----------
+        st.subheader(f"📊 {stock_name} · {symbol}")
 
-        c4.metric(
-            "Momentum",
-            f"{momentum:.2f}%"
-            if pd.notna(momentum)
-            else "N/A"
-        )
+        a, b, c, d = st.columns(4)
 
-        # ==================================
-        # SIGNAL
-        # ==================================
+        a.metric("Kurs", f"{price:.2f} {currency}")
+        b.metric("EMA 9", f"{latest['EMA9']:.2f}")
+        c.metric("EMA 21", f"{latest['EMA21']:.2f}")
 
-        st.divider()
+        if pd.notna(latest["VWAP"]):
+            d.metric("VWAP", f"{latest['VWAP']:.2f}")
+        else:
+            d.metric("VWAP", "Nicht verfügbar")
 
-        st.subheader("🧠 Handelssignal")
+        st.subheader("Handelssignal")
 
-        if signal == "KAUFKANDIDAT":
-            st.success("🟢 " + signal)
+        if signal == "BUY":
+            st.success("🟢 KAUFSIGNAL")
 
-        elif signal == "ABWÄRTSTREND":
-            st.error("🔴 " + signal)
+        elif signal == "SELL":
+            st.error("🔴 VERKAUFSSIGNAL")
 
         else:
-            st.warning("🟡 " + signal)
+            st.warning("🟡 ABWARTEN")
 
-        if pd.notna(vwap):
-            st.write(
-                f"VWAP: **{vwap:.2f} {currency}**"
-            )
-        else:
-            st.info(
-                "VWAP nicht verfügbar. "
-                "Möglicherweise fehlen Volumendaten."
-            )
-
-        st.caption(
-            "Technische Analyse auf Basis von EMA 9, "
-            "EMA 21, VWAP und Momentum. "
-            "Keine garantierte Prognose."
-        )
-
-        # ==================================
-        # CHART
-        # ==================================
-
-        st.divider()
-
-        st.subheader("📈 Kursdiagramm")
+        # ---------- CHART ----------
+        st.subheader("📈 Kursanalyse")
 
         chart = df.set_index("datetime")[
-            ["close", "EMA 9", "EMA 21", "VWAP"]
+            ["close", "EMA9", "EMA21", "VWAP"]
         ]
 
-        st.line_chart(
-            chart,
-            height=420
-        )
+        st.line_chart(chart, height=400)
 
-        # ==================================
-        # PAPER TRADING
-        # ==================================
-
+        # ---------- OPEN POSITION ----------
         st.divider()
+        st.subheader("Offene Position")
 
-        st.subheader("💶 Paper Trading")
+        pos = st.session_state.position
 
-        p1, p2 = st.columns(2)
-
-        p1.metric(
-            "Virtuelles Startkapital",
-            f"{capital:,.2f} €"
-        )
-
-        p2.metric(
-            "Realisierter Gewinn / Verlust",
-            f"{st.session_state.realized_pnl:+.2f} €"
-        )
-
-        position = st.session_state.position
-
-        if position is None:
-
-            st.write("Neue virtuelle Position")
-
-            trade_value = st.number_input(
-                f"Positionswert ({currency})",
-                min_value=10.0,
-                value=100.0,
-                step=10.0
-            )
-
-            if st.button(
-                "🟢 Virtuell kaufen",
-                use_container_width=True
-            ):
-
-                if currency != "EUR":
-                    st.warning(
-                        "Das virtuelle Konto ist in EUR. "
-                        "Für USD-Trades muss erst eine "
-                        "Währungsumrechnung ergänzt werden."
-                    )
-
-                elif trade_value > capital:
-                    st.error(
-                        "Der Positionswert übersteigt "
-                        "das virtuelle Startkapital."
-                    )
-
-                else:
-
-                    st.session_state.position = {
-                        "symbol": symbol,
-                        "entry": price,
-                        "quantity": trade_value / price,
-                        "currency": currency,
-                        "value": trade_value
-                    }
-
-                    st.success(
-                        "Virtuelle Position eröffnet."
-                    )
-
-                    st.rerun()
-
-        else:
-
-            st.info(
-                f"Offene Position: {position['symbol']} "
-                f"bei {position['entry']:.2f} "
-                f"{position['currency']}"
-            )
-
-            if position["symbol"] == symbol:
-
+        if pos:
+            if pos["symbol"] == symbol:
                 unrealized = (
-                    price - position["entry"]
-                ) * position["quantity"]
+                    price - pos["entry"]
+                ) * pos["quantity"]
+
+                p1, p2, p3 = st.columns(3)
+
+                p1.metric("Einstieg", f"{pos['entry']:.2f}")
+                p2.metric("Stop-Loss", f"{pos['stop']:.2f}")
+                p3.metric("Take-Profit", f"{pos['target']:.2f}")
 
                 st.metric(
                     "Unrealisierter Gewinn / Verlust",
                     f"{unrealized:+.2f} {currency}"
                 )
 
-                if st.button(
-                    "🔴 Virtuell verkaufen",
-                    use_container_width=True
-                ):
-
-                    st.session_state.history.append({
-                        "Aktie": position["symbol"],
-                        "Einstieg": position["entry"],
-                        "Ausstieg": price,
-                        "Ergebnis": unrealized,
-                        "Währung": currency
-                    })
-
-                    if currency == "EUR":
-                        st.session_state.realized_pnl += unrealized
-
-                    st.session_state.position = None
-
-                    st.success(
-                        "Virtuelle Position geschlossen."
-                    )
-
+                if st.button("Position manuell schließen"):
+                    close_position(price, "Manuell")
                     st.rerun()
 
             else:
-                st.warning(
-                    "Bitte wähle die Aktie deiner "
-                    "offenen Position aus, um sie zu verwalten."
+                st.info(
+                    f"Offene Position in {pos['symbol']}. "
+                    "Wähle diese Aktie aus, um sie zu verwalten."
                 )
+        else:
+            st.info("Keine offene virtuelle Position.")
 
-        # ==================================
-        # HISTORY
-        # ==================================
-
+        # ---------- HISTORY ----------
         st.divider()
-
         st.subheader("📚 Trade-Historie")
 
         if st.session_state.history:
-
             history_df = pd.DataFrame(
                 st.session_state.history
             )
@@ -545,49 +474,31 @@ try:
                 history_df,
                 use_container_width=True
             )
-
         else:
-
-            st.info(
-                "Noch keine abgeschlossenen Trades."
-            )
-
-        # ==================================
-        # RAW DATA
-        # ==================================
-
-        with st.expander("Letzte Kursdaten anzeigen"):
-
-            st.dataframe(
-                df.tail(15).sort_values(
-                    "datetime",
-                    ascending=False
-                ),
-                use_container_width=True
-            )
+            st.info("Noch keine abgeschlossenen Trades.")
 
         st.caption(
-            f"Letzter Datenzeitpunkt: {latest['datetime']}"
+            f"Letzter Kurszeitpunkt: {latest['datetime']}"
         )
 
 except Exception as error:
+    st.error(f"Fehler beim Datenabruf: {error}")
 
-    st.error(
-        f"Marktdaten konnten nicht geladen werden: {error}"
-    )
-
-    st.info(
-        "Bitte prüfe den API-Key, das Datenkontingent, "
-        "das gewählte Symbol und die Marktverfügbarkeit."
-    )
-
-# ==========================================
-# FOOTER
-# ==========================================
-
+# ---------- STATUS ----------
 st.divider()
 
-st.info(
-    "NEUROTRADE AI · Paper Trading Only. "
-    "Es werden keine echten Börsenorders ausgeführt."
+st.subheader("Systemstatus")
+
+st.write(
+    "Bot: " +
+    ("Aktiviert" if st.session_state.bot_active else "Pausiert")
+)
+
+st.write(st.session_state.message)
+
+st.caption(
+    "Hinweis: Stop-Loss und Take-Profit werden nur geprüft, "
+    "wenn neue Daten geladen werden. Kurslücken und Slippage "
+    "sind nicht simuliert. Kontostand und Historie werden "
+    "derzeit nur in der App-Sitzung gehalten."
 )
