@@ -5,12 +5,6 @@ import requests
 import sqlite3
 import math
 from datetime import datetime, timezone, date
-from pathlib import Path
-
-# ============================================================
-# NEUROTRADE v8.0
-# Ausschliesslich virtueller Handel - keine echten Börsenorders
-# ============================================================
 
 st.set_page_config(
     page_title="NeuroTrade AI",
@@ -18,20 +12,14 @@ st.set_page_config(
     layout="wide"
 )
 
-DB_FILE = "neurotrade_v8.db"
+DB_FILE = "neurotrade_v9.db"
 API_URL = "https://api.twelvedata.com"
 START_CAPITAL = 10000.0
 RISK_PER_TRADE = 0.005
 DAILY_LOSS_LIMIT = 50.0
 MAX_TRADES_PER_DAY = 5
+SCAN_SECONDS = 150
 INTERVAL = "5min"
-OUTPUT_SIZE = 120
-
-# ------------------------------------------------------------
-# Märkte und Instrumente
-# Symbole können je nach Datenzugang unterschiedlich verfügbar
-# sein. Nicht verfügbare Symbole werden als Fehler angezeigt.
-# ------------------------------------------------------------
 
 MARKETS = {
     "Aktien": {
@@ -83,42 +71,48 @@ MARKETS = {
 # Datenbank
 # ------------------------------------------------------------
 
-def db():
+def connect_db():
     return sqlite3.connect(DB_FILE, timeout=20)
 
 def init_db():
-    with db() as con:
+    with connect_db() as con:
         con.execute("""
             CREATE TABLE IF NOT EXISTS trades (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                market TEXT NOT NULL,
-                name TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                currency TEXT NOT NULL,
-                quantity REAL NOT NULL,
-                entry_price REAL NOT NULL,
-                entry_fx REAL NOT NULL,
-                stop_price REAL NOT NULL,
-                target_price REAL NOT NULL,
-                opened_at TEXT NOT NULL,
+                market TEXT,
+                name TEXT,
+                symbol TEXT,
+                currency TEXT,
+                quantity REAL,
+                entry_price REAL,
+                entry_fx REAL,
+                stop_price REAL,
+                target_price REAL,
+                opened_at TEXT,
                 exit_price REAL,
                 exit_fx REAL,
                 closed_at TEXT,
                 pnl_eur REAL,
-                status TEXT NOT NULL
+                status TEXT
             )
         """)
         con.execute("""
-            CREATE TABLE IF NOT EXISTS processed_candles (
-                symbol TEXT PRIMARY KEY,
-                candle_time TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS scan_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                checked_at TEXT,
+                market TEXT,
+                name TEXT,
+                symbol TEXT,
+                price REAL,
+                signal TEXT,
+                message TEXT
             )
         """)
         con.commit()
 
-def get_open_position():
-    with db() as con:
-        row = con.execute("""
+def open_position():
+    with connect_db() as con:
+        return con.execute("""
             SELECT id, market, name, symbol, currency, quantity,
                    entry_price, entry_fx, stop_price, target_price,
                    opened_at
@@ -126,213 +120,199 @@ def get_open_position():
             WHERE status='OPEN'
             ORDER BY id DESC LIMIT 1
         """).fetchone()
-    return row
 
-def get_history():
-    with db() as con:
+def history():
+    with connect_db() as con:
         return pd.read_sql_query(
-            "SELECT * FROM trades ORDER BY id DESC LIMIT 100",
+            "SELECT * FROM trades ORDER BY id DESC LIMIT 200",
             con
         )
 
-def get_daily_stats():
-    today = date.today().isoformat()
-    with db() as con:
-        row = con.execute("""
-            SELECT
-                COUNT(*),
-                COALESCE(SUM(CASE WHEN pnl_eur < 0 THEN pnl_eur ELSE 0 END), 0)
-            FROM trades
-            WHERE status='CLOSED' AND substr(closed_at, 1, 10)=?
-        """, (today,)).fetchone()
-        trades_today = con.execute("""
-            SELECT COUNT(*) FROM trades
-            WHERE substr(opened_at, 1, 10)=?
-        """, (today,)).fetchone()[0]
-    return int(trades_today), float(row[1])
+def log_scan(market, name, symbol, price, signal, message):
+    with connect_db() as con:
+        con.execute("""
+            INSERT INTO scan_log
+            (checked_at, market, name, symbol, price, signal, message)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, (
+            datetime.now(timezone.utc).isoformat(),
+            market, name, symbol, price, signal, message
+        ))
+        con.commit()
 
-def get_balance():
-    with db() as con:
+def daily_stats():
+    today = date.today().isoformat()
+    with connect_db() as con:
+        count = con.execute("""
+            SELECT COUNT(*) FROM trades
+            WHERE substr(opened_at,1,10)=?
+        """, (today,)).fetchone()[0]
+
+        loss = con.execute("""
+            SELECT COALESCE(SUM(pnl_eur),0) FROM trades
+            WHERE status='CLOSED'
+            AND substr(closed_at,1,10)=?
+            AND pnl_eur < 0
+        """, (today,)).fetchone()[0]
+
+        return int(count), float(loss)
+
+def balance():
+    with connect_db() as con:
         pnl = con.execute("""
-            SELECT COALESCE(SUM(pnl_eur), 0)
+            SELECT COALESCE(SUM(pnl_eur),0)
             FROM trades WHERE status='CLOSED'
         """).fetchone()[0]
     return START_CAPITAL + float(pnl)
 
 # ------------------------------------------------------------
-# Twelve Data API
+# API
 # ------------------------------------------------------------
 
-def get_api_key():
+def api_key():
     try:
         return st.secrets["TWELVE_DATA_API_KEY"]
     except Exception:
         return ""
 
-def api_request(endpoint, params):
-    key = get_api_key()
+def api_call(endpoint, params):
+    key = api_key()
     if not key:
-        raise RuntimeError(
-            "API-Schlüssel fehlt. Bitte in Streamlit unter "
-            "Settings > Secrets TWELVE_DATA_API_KEY eintragen."
-        )
+        raise RuntimeError("TWELVE_DATA_API_KEY fehlt in Streamlit Secrets.")
 
-    params = dict(params)
-    params["apikey"] = key
+    p = dict(params)
+    p["apikey"] = key
 
     try:
         response = requests.get(
             f"{API_URL}/{endpoint}",
-            params=params,
+            params=p,
             timeout=20
         )
         response.raise_for_status()
         data = response.json()
     except requests.RequestException as exc:
-        raise RuntimeError(f"Verbindung zu Twelve Data fehlgeschlagen: {exc}")
+        raise RuntimeError(f"API-Verbindungsfehler: {exc}")
 
-    if isinstance(data, dict) and data.get("status") == "error":
-        raise RuntimeError(data.get("message", "Unbekannter API-Fehler"))
-
-    if isinstance(data, dict) and "code" in data and "message" in data:
-        raise RuntimeError(data["message"])
+    if isinstance(data, dict) and (
+        data.get("status") == "error" or
+        ("code" in data and "message" in data)
+    ):
+        raise RuntimeError(data.get("message", "API-Fehler"))
 
     return data
 
-@st.cache_data(ttl=45, show_spinner=False)
-def get_prices(symbol, interval=INTERVAL):
-    data = api_request("time_series", {
+@st.cache_data(ttl=90, show_spinner=False)
+def fetch_prices(symbol):
+    data = api_call("time_series", {
         "symbol": symbol,
-        "interval": interval,
-        "outputsize": OUTPUT_SIZE,
+        "interval": INTERVAL,
+        "outputsize": 100,
         "timezone": "UTC",
         "format": "JSON"
     })
 
-    values = data.get("values")
-    if not values:
-        raise RuntimeError(
-            f"Keine Kursdaten für {symbol} erhalten. "
-            "Symbol oder Datenzugang prüfen."
-        )
+    if not data.get("values"):
+        raise RuntimeError(f"Keine Kursdaten für {symbol}.")
 
-    df = pd.DataFrame(values)
-    required = ["datetime", "open", "high", "low", "close"]
+    df = pd.DataFrame(data["values"])
 
-    for col in required:
-        if col not in df.columns:
-            raise RuntimeError(f"API-Antwort enthält kein Feld: {col}")
+    for col in ["open", "high", "low", "close"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
 
-    for col in ["open", "high", "low", "close", "volume"]:
-        if col in df.columns:
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    if "volume" not in df.columns:
+    if "volume" in df.columns:
+        df["volume"] = pd.to_numeric(
+            df["volume"], errors="coerce"
+        ).fillna(0)
+    else:
         df["volume"] = 0.0
 
-    df = df.dropna(subset=["close", "high", "low", "open"])
+    df = df.dropna(
+        subset=["open", "high", "low", "close"]
+    )
     df = df.sort_values("datetime").reset_index(drop=True)
 
     if len(df) < 30:
-        raise RuntimeError("Zu wenige Kursdaten für eine zuverlässige Analyse.")
+        raise RuntimeError("Zu wenige Kursdaten.")
 
     return df
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def get_eur_rate(currency):
-    """Wert einer Einheit der Kurswährung in EUR."""
-    currency = currency.upper()
-
+def eur_rate(currency):
     if currency == "EUR":
         return 1.0
 
-    data = api_request("exchange_rate", {
+    data = api_call("exchange_rate", {
         "symbol": f"{currency}/EUR",
         "format": "JSON"
     })
 
     rate = float(data.get("rate", 0))
     if rate <= 0:
-        raise RuntimeError(
-            f"Kein gültiger Wechselkurs für {currency}/EUR."
-        )
+        raise RuntimeError(f"Wechselkurs {currency}/EUR nicht verfügbar.")
     return rate
 
 # ------------------------------------------------------------
-# Technische Analyse
+# Analyse
 # ------------------------------------------------------------
 
-def analyze(df, market):
-    data = df.copy()
+def analyze(df):
+    d = df.copy()
 
-    data["ema9"] = data["close"].ewm(
+    d["ema9"] = d["close"].ewm(
         span=9, adjust=False
     ).mean()
 
-    data["ema21"] = data["close"].ewm(
+    d["ema21"] = d["close"].ewm(
         span=21, adjust=False
     ).mean()
 
-    delta = data["close"].diff()
-    gains = delta.clip(lower=0)
-    losses = -delta.clip(upper=0)
+    delta = d["close"].diff()
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
 
-    avg_gain = gains.ewm(
+    avg_gain = gain.ewm(
         alpha=1/14, adjust=False, min_periods=14
     ).mean()
-
-    avg_loss = losses.ewm(
+    avg_loss = loss.ewm(
         alpha=1/14, adjust=False, min_periods=14
     ).mean()
 
     rs = avg_gain / avg_loss.replace(0, float("nan"))
-    data["rsi"] = 100 - (100 / (1 + rs))
-    data["rsi"] = data["rsi"].fillna(50)
+    d["rsi"] = (100 - 100 / (1 + rs)).fillna(50)
 
-    previous_close = data["close"].shift(1)
+    previous = d["close"].shift(1)
+    tr = pd.concat([
+        d["high"] - d["low"],
+        (d["high"] - previous).abs(),
+        (d["low"] - previous).abs()
+    ], axis=1).max(axis=1)
 
-    tr1 = data["high"] - data["low"]
-    tr2 = (data["high"] - previous_close).abs()
-    tr3 = (data["low"] - previous_close).abs()
+    d["atr"] = tr.rolling(14).mean()
 
-    data["tr"] = pd.concat(
-        [tr1, tr2, tr3], axis=1
-    ).max(axis=1)
+    last = d.iloc[-1]
 
-    data["atr"] = data["tr"].rolling(14).mean()
-
-    # VWAP nur berechnen, wenn brauchbare Volumendaten existieren.
-    volume = pd.to_numeric(data["volume"], errors="coerce").fillna(0)
-    if volume.sum() > 0:
-        typical = (
-            data["high"] + data["low"] + data["close"]
-        ) / 3
-        data["vwap"] = (
-            (typical * volume).cumsum() / volume.cumsum()
+    # VWAP ist optional, weil viele Forex-Daten
+    # kein brauchbares Börsenvolumen enthalten.
+    if d["volume"].sum() > 0:
+        typical = (d["high"] + d["low"] + d["close"]) / 3
+        d["vwap"] = (
+            (typical * d["volume"]).cumsum()
+            / d["volume"].cumsum()
         )
     else:
-        data["vwap"] = float("nan")
-
-    latest = data.iloc[-1]
-    previous = data.iloc[-2]
-
-    # Marktübergreifende Strategie:
-    # EMA-Trend + RSI-Bestätigung.
-    # VWAP ist optional und blockiert Forex/Krypto nicht.
-    trend_up = latest["ema9"] > latest["ema21"]
-    trend_down = latest["ema9"] < latest["ema21"]
+        d["vwap"] = float("nan")
 
     buy = (
-        trend_up
-        and latest["rsi"] >= 50
-        and latest["rsi"] <= 70
-        and latest["close"] > latest["ema9"]
+        last["ema9"] > last["ema21"]
+        and last["close"] > last["ema9"]
+        and 50 <= last["rsi"] <= 70
     )
 
     sell = (
-        trend_down
-        or latest["rsi"] >= 75
-        or latest["rsi"] <= 30
+        last["ema9"] < last["ema21"]
+        or last["rsi"] >= 75
+        or last["rsi"] <= 30
     )
 
     if buy:
@@ -342,65 +322,42 @@ def analyze(df, market):
     else:
         signal = "ABWARTEN"
 
-    return data, signal
+    return d, signal
 
 # ------------------------------------------------------------
-# Virtueller Handel
+# Virtuelle Trades
 # ------------------------------------------------------------
 
-def already_processed(symbol, candle_time):
-    with db() as con:
-        row = con.execute("""
-            SELECT candle_time FROM processed_candles
-            WHERE symbol=?
-        """, (symbol,)).fetchone()
-    return row is not None and row[0] == candle_time
+def open_trade(market, name, symbol, currency, price, atr):
+    position = open_position()
+    if position:
+        return False, "Es ist bereits eine Position offen."
 
-def mark_processed(symbol, candle_time):
-    with db() as con:
-        con.execute("""
-            INSERT INTO processed_candles(symbol, candle_time)
-            VALUES(?, ?)
-            ON CONFLICT(symbol) DO UPDATE SET candle_time=excluded.candle_time
-        """, (symbol, candle_time))
-        con.commit()
+    count, loss = daily_stats()
 
-def open_paper_trade(market, name, symbol, currency, price, atr):
-    if get_open_position() is not None:
-        return False, "Es ist bereits eine Position geöffnet."
-
-    trades_today, daily_loss = get_daily_stats()
-
-    if daily_loss <= -DAILY_LOSS_LIMIT:
+    if loss <= -DAILY_LOSS_LIMIT:
         return False, "Tagesverlustlimit erreicht."
 
-    if trades_today >= MAX_TRADES_PER_DAY:
-        return False, "Maximale Anzahl an Trades heute erreicht."
+    if count >= MAX_TRADES_PER_DAY:
+        return False, "Maximal 5 Trades heute erreicht."
 
     if not math.isfinite(atr) or atr <= 0:
-        return False, "ATR ist nicht verfügbar."
+        return False, "ATR nicht verfügbar."
 
-    try:
-        fx = get_eur_rate(currency)
-    except Exception as exc:
-        return False, f"EUR-Umrechnung nicht möglich: {exc}"
+    fx = eur_rate(currency)
+    stop = price - 1.5 * atr
+    risk_per_unit = (price - stop) * fx
 
-    stop = price - (1.5 * atr)
-    risk_per_unit_eur = (price - stop) * fx
+    if risk_per_unit <= 0:
+        return False, "Positionsgröße nicht berechenbar."
 
-    if risk_per_unit_eur <= 0:
-        return False, "Positionsgröße konnte nicht berechnet werden."
+    quantity = balance() * RISK_PER_TRADE / risk_per_unit
+    target = price + 2 * (price - stop)
 
-    balance = get_balance()
-    risk_eur = balance * RISK_PER_TRADE
-    quantity = risk_eur / risk_per_unit_eur
-
-    if quantity <= 0 or not math.isfinite(quantity):
+    if not math.isfinite(quantity) or quantity <= 0:
         return False, "Ungültige Positionsgröße."
 
-    target = price + (2 * (price - stop))
-
-    with db() as con:
+    with connect_db() as con:
         con.execute("""
             INSERT INTO trades (
                 market, name, symbol, currency, quantity,
@@ -415,306 +372,243 @@ def open_paper_trade(market, name, symbol, currency, price, atr):
         ))
         con.commit()
 
-    return True, "Virtuelle Position eröffnet."
+    return True, "Virtueller Kauf ausgeführt."
 
-def close_paper_trade(position, price, reason):
-    trade_id = position[0]
-    quantity = float(position[5])
-    entry_price = float(position[6])
-    entry_fx = float(position[7])
-    currency = position[4]
-
-    try:
-        exit_fx = get_eur_rate(currency)
-    except Exception:
-        # Keine falsche Abrechnung bei fehlendem Wechselkurs.
-        return False, "Schließen pausiert: EUR-Wechselkurs nicht verfügbar."
-
+def close_trade(pos, price, reason):
+    fx = eur_rate(pos[4])
     pnl = (
-        (price * exit_fx) - (entry_price * entry_fx)
-    ) * quantity
+        price * fx - float(pos[6]) * float(pos[7])
+    ) * float(pos[5])
 
-    with db() as con:
+    with connect_db() as con:
         con.execute("""
             UPDATE trades
             SET exit_price=?, exit_fx=?, closed_at=?,
                 pnl_eur=?, status='CLOSED'
             WHERE id=? AND status='OPEN'
         """, (
-            price,
-            exit_fx,
+            price, fx,
             datetime.now(timezone.utc).isoformat(),
-            pnl,
-            trade_id
+            pnl, pos[0]
         ))
         con.commit()
 
-    return True, f"{reason}. Ergebnis: {pnl:+.2f} €"
+    return f"{reason}: {pnl:+.2f} €"
 
-def process_candle(market, name, symbol, currency, df, signal, auto_trade):
-    latest = df.iloc[-1]
-    candle_time = str(latest["datetime"])
-    price = float(latest["close"])
-    high = float(latest["high"])
-    low = float(latest["low"])
-    atr = float(latest["atr"])
+def handle_instrument(market, name, symbol, currency, df, signal):
+    last = df.iloc[-1]
+    price = float(last["close"])
+    high = float(last["high"])
+    low = float(last["low"])
+    atr = float(last["atr"]) if pd.notna(last["atr"]) else 0.0
 
-    position = get_open_position()
+    pos = open_position()
 
-    # Nur eine Verarbeitung je neuer Kerze.
-    if already_processed(symbol, candle_time):
-        return "Diese Kerze wurde bereits verarbeitet."
+    if pos:
+        if pos[3] != symbol:
+            return "Andere Position offen; neue Käufe pausieren."
 
-    message = "Neue Kerze verarbeitet."
+        if low <= float(pos[8]):
+            return close_trade(pos, float(pos[8]), "Stop-Loss")
+        if high >= float(pos[9]):
+            return close_trade(pos, float(pos[9]), "Kursziel")
+        if signal == "VERKAUF":
+            return close_trade(pos, price, "Verkaufssignal")
 
-    if position is not None:
-        pos_symbol = position[3]
+        return "Offene Position wird überwacht."
 
-        if pos_symbol == symbol:
-            stop = float(position[8])
-            target = float(position[9])
-
-            # Konservativ: Falls Stop und Ziel in derselben Kerze
-            # berührt wurden, wird der Stop zuerst angenommen.
-            if low <= stop:
-                ok, message = close_paper_trade(
-                    position, stop, "Stop-Loss ausgelöst"
-                )
-            elif high >= target:
-                ok, message = close_paper_trade(
-                    position, target, "Kursziel erreicht"
-                )
-            elif signal == "VERKAUF" and auto_trade:
-                ok, message = close_paper_trade(
-                    position, price, "Verkaufssignal"
-                )
-            else:
-                message = "Position wird weiter überwacht."
-        else:
-            message = (
-                f"Position in {pos_symbol} ist noch offen. "
-                "Es wird kein weiterer Trade eröffnet."
-            )
-
-    elif auto_trade and signal == "KAUF":
-        ok, message = open_paper_trade(
+    if signal == "KAUF":
+        ok, message = open_trade(
             market, name, symbol, currency, price, atr
         )
+        return message
 
-    mark_processed(symbol, candle_time)
-    return message
+    return "Kein Kaufsignal – warte auf nächste Prüfung."
 
 # ------------------------------------------------------------
-# Dashboard
+# Scanner
 # ------------------------------------------------------------
+
+ALL_INSTRUMENTS = []
+for market_name, instruments in MARKETS.items():
+    for instrument_name, details in instruments.items():
+        ALL_INSTRUMENTS.append((
+            market_name, instrument_name, details[0], details[1]
+        ))
 
 init_db()
 
-st.title("📈 NeuroTrade AI")
-st.caption(
-    "Version 8.0 | Automatisierter virtueller Handel | "
-    "Keine echten Börsenorders"
-)
+if "scan_index" not in st.session_state:
+    st.session_state.scan_index = 0
 
-if not get_api_key():
-    st.error(
-        "API-Schlüssel fehlt. Öffne in Streamlit "
-        "Manage app > Settings > Secrets und prüfe "
-        "TWELVE_DATA_API_KEY."
-    )
+if "auto_enabled" not in st.session_state:
+    st.session_state.auto_enabled = True
+
+st.title("📈 NeuroTrade AI")
+st.caption("Version 9.0 · Automatischer Multi-Markt-Paper-Trader")
+
+if not api_key():
+    st.error("API-Schlüssel fehlt in Streamlit Secrets.")
     st.stop()
 
-# Auswahl
-col1, col2, col3 = st.columns(3)
-
-with col1:
-    market = st.selectbox("Markt", list(MARKETS.keys()))
-
-with col2:
-    instrument_names = list(MARKETS[market].keys())
-    name = st.selectbox("Instrument", instrument_names)
-
-with col3:
-    interval_choice = st.selectbox(
-        "Zeitrahmen",
-        ["5min", "15min", "30min", "1h"],
-        index=0
-    )
-
-symbol, currency = MARKETS[market][name]
-
-st.divider()
-
-# Risiko und Kontostand
-balance = get_balance()
-trades_today, daily_loss = get_daily_stats()
-position = get_open_position()
-
-a, b, c, d = st.columns(4)
-a.metric("Virtuelles Kapital", f"{balance:,.2f} €")
-b.metric("Trades heute", f"{trades_today}/{MAX_TRADES_PER_DAY}")
-c.metric("Tagesverlust", f"{daily_loss:,.2f} €")
-d.metric("Risikolimit pro Trade", "0,5 %")
-
-st.caption(
-    f"Tagesverlustgrenze: {DAILY_LOSS_LIMIT:.2f} € | "
-    f"Startkapital: {START_CAPITAL:,.2f} €"
-)
-
-# Automatik
-auto_trade = st.toggle(
+# Automatik standardmäßig eingeschaltet
+st.session_state.auto_enabled = st.toggle(
     "Automatischen virtuellen Handel aktivieren",
-    value=False,
-    help="Bei neuen Kerzen werden Signale automatisch verarbeitet. "
-         "Es werden niemals echte Börsenorders gesendet."
+    value=st.session_state.auto_enabled
 )
 
 st.warning(
-    "Die Automatik arbeitet nur, solange die Streamlit-App aktiv ist. "
-    "Kostenloses Hosting garantiert keinen durchgehenden 24/7-Betrieb."
+    "Nur virtuelles Trading. Die App muss geöffnet und aktiv sein. "
+    "Kostenloses Hosting garantiert keinen 24/7-Betrieb."
 )
 
-# ------------------------------------------------------------
-# Live-Analyse: Aktualisierung alle 60 Sekunden
-# ------------------------------------------------------------
+count, daily_loss = daily_stats()
+pos = open_position()
 
-@st.fragment(run_every="60s")
-def live_dashboard():
-    st.subheader(f"{name} · {symbol}")
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Virtuelles Kapital", f"{balance():,.2f} €")
+c2.metric("Trades heute", f"{count}/5")
+c3.metric("Tagesverlust", f"{daily_loss:.2f} €")
+c4.metric("Instrumente im Scanner", len(ALL_INSTRUMENTS))
+
+# Statusbereich
+status_area = st.container()
+
+@st.fragment(run_every=f"{SCAN_SECONDS}s")
+def automatic_scanner():
+    if not st.session_state.auto_enabled:
+        st.info("Automatik ausgeschaltet.")
+        return
+
+    # Offene Position zuerst überwachen.
+    pos = open_position()
+
+    if pos:
+        selected = next(
+            (
+                item for item in ALL_INSTRUMENTS
+                if item[2] == pos[3]
+            ),
+            None
+        )
+        if selected is None:
+            st.error("Offene Position ist nicht in der Instrumentenliste.")
+            return
+    else:
+        selected = ALL_INSTRUMENTS[
+            st.session_state.scan_index % len(ALL_INSTRUMENTS)
+        ]
+        st.session_state.scan_index = (
+            st.session_state.scan_index + 1
+        ) % len(ALL_INSTRUMENTS)
+
+    market, name, symbol, currency = selected
+
+    st.subheader("Automatischer Markt-Scanner")
+    st.write(f"**Prüfe gerade:** {market} · {name} ({symbol})")
 
     try:
-        df = get_prices(symbol, interval_choice)
-        analyzed, signal = analyze(df, market)
+        df = fetch_prices(symbol)
+        analyzed, signal = analyze(df)
+
         latest = analyzed.iloc[-1]
-
         price = float(latest["close"])
-        ema9 = float(latest["ema9"])
-        ema21 = float(latest["ema21"])
-        rsi = float(latest["rsi"])
-        atr = float(latest["atr"]) if pd.notna(latest["atr"]) else 0.0
-        vwap = latest["vwap"]
 
-        x1, x2, x3, x4 = st.columns(4)
-        x1.metric("Letzter Kurs", f"{price:,.5f} {currency}")
-        x2.metric("EMA 9", f"{ema9:,.5f}")
-        x3.metric("EMA 21", f"{ema21:,.5f}")
-        x4.metric("RSI 14", f"{rsi:.1f}")
+        message = handle_instrument(
+            market, name, symbol, currency,
+            analyzed, signal
+        )
+
+        log_scan(
+            market, name, symbol, price, signal, message
+        )
 
         if signal == "KAUF":
-            st.success("🟢 Signal: KAUF")
+            st.success(f"🟢 Kaufsignal: {name}")
         elif signal == "VERKAUF":
-            st.error("🔴 Signal: VERKAUF")
+            st.error(f"🔴 Verkaufssignal: {name}")
         else:
-            st.info("🟡 Signal: ABWARTEN")
+            st.info(f"🟡 {name}: Abwarten")
 
-        if pd.notna(vwap):
-            st.write(f"VWAP: {float(vwap):,.5f}")
+        st.write(message)
+        st.write(f"Letzter Kurs: {price:.6f} {currency}")
+        st.write(f"RSI: {latest['rsi']:.1f}")
+        st.write(f"EMA 9: {latest['ema9']:.6f}")
+        st.write(f"EMA 21: {latest['ema21']:.6f}")
+
+        if pd.notna(latest["vwap"]):
+            st.write(f"VWAP: {latest['vwap']:.6f}")
         else:
-            st.write("VWAP: Keine brauchbaren Volumendaten verfügbar.")
+            st.write("VWAP: nicht verfügbar – wird nicht vorausgesetzt.")
 
-        st.write(
+        st.caption(
             f"Letzte Kerze (UTC): {latest['datetime']} | "
-            f"ATR: {atr:.6f}"
+            f"Nächste Prüfung in ca. {SCAN_SECONDS} Sekunden."
         )
-
-        # Position und automatischer Handel
-        result = process_candle(
-            market, name, symbol, currency,
-            analyzed, signal, auto_trade
-        )
-        st.caption(result)
-
-        current_position = get_open_position()
-
-        if current_position:
-            st.subheader("Offene virtuelle Position")
-            st.write(f"Instrument: {current_position[2]}")
-            st.write(f"Symbol: {current_position[3]}")
-            st.write(f"Menge: {current_position[5]:.6f}")
-            st.write(f"Einstieg: {current_position[6]:.6f}")
-            st.write(f"Stop-Loss: {current_position[8]:.6f}")
-            st.write(f"Kursziel: {current_position[9]:.6f}")
-
-            if current_position[3] == symbol:
-                try:
-                    fx = get_eur_rate(currency)
-                    unrealized = (
-                        (price * fx)
-                        - (current_position[6] * current_position[7])
-                    ) * current_position[5]
-                    st.metric(
-                        "Unrealisierter Gewinn/Verlust",
-                        f"{unrealized:+.2f} €"
-                    )
-                except Exception:
-                    st.caption("Aktueller EUR-Wechselkurs nicht verfügbar.")
-
-        st.subheader("Kursverlauf")
-        chart = analyzed.set_index("datetime")[
-            ["close", "ema9", "ema21"]
-        ]
-        st.line_chart(chart)
-
-        with st.expander("Letzte Kursdaten"):
-            st.dataframe(
-                analyzed.tail(15)[
-                    ["datetime", "open", "high", "low",
-                     "close", "ema9", "ema21", "rsi"]
-                ].sort_values("datetime", ascending=False),
-                use_container_width=True
-            )
 
     except Exception as exc:
-        st.error(f"Analyse nicht möglich: {exc}")
-        st.info(
-            "Prüfe das Symbol, den Twelve-Data-Zugang und "
-            "dein API-Limit. Nicht jedes Instrument ist in jedem "
-            "kostenlosen Datenpaket verfügbar."
+        log_scan(
+            market, name, symbol, None,
+            "FEHLER", str(exc)
         )
+        st.error(f"{symbol}: {exc}")
+        st.caption("Der Scanner fährt beim nächsten Durchlauf fort.")
 
-live_dashboard()
+    pos = open_position()
+    if pos:
+        st.subheader("Offene virtuelle Position")
+        st.write(f"Instrument: {pos[2]} ({pos[3]})")
+        st.write(f"Einstieg: {pos[6]:.6f}")
+        st.write(f"Menge: {pos[5]:.6f}")
+        st.write(f"Stop-Loss: {pos[8]:.6f}")
+        st.write(f"Kursziel: {pos[9]:.6f}")
+    else:
+        st.write("Aktuell keine offene Position.")
+
+automatic_scanner()
+
+# ------------------------------------------------------------
+# Scanner-Protokoll
+# ------------------------------------------------------------
+
+st.divider()
+st.subheader("Letzte Scanner-Aktivitäten")
+
+with connect_db() as con:
+    logs = pd.read_sql_query("""
+        SELECT checked_at, market, name, symbol,
+               price, signal, message
+        FROM scan_log
+        ORDER BY id DESC LIMIT 30
+    """, con)
+
+if logs.empty:
+    st.info("Noch keine Scanner-Aktivitäten.")
+else:
+    st.dataframe(logs, use_container_width=True)
 
 # ------------------------------------------------------------
 # Handelshistorie
 # ------------------------------------------------------------
 
 st.divider()
-st.subheader("📚 Handelshistorie")
+st.subheader("Virtuelle Handelshistorie")
 
-history = get_history()
+trades = history()
 
-if history.empty:
-    st.info("Noch keine virtuellen Trades vorhanden.")
+if trades.empty:
+    st.info("Noch keine Trades.")
 else:
-    visible = history[
-        [
+    st.dataframe(
+        trades[[
             "market", "name", "symbol", "quantity",
             "entry_price", "exit_price", "pnl_eur",
             "status", "opened_at", "closed_at"
-        ]
-    ].copy()
+        ]],
+        use_container_width=True
+    )
 
-    st.dataframe(visible, use_container_width=True)
-
-    closed = history[history["status"] == "CLOSED"]
-    if not closed.empty:
-        wins = int((closed["pnl_eur"] > 0).sum())
-        losses = int((closed["pnl_eur"] <= 0).sum())
-        winrate = wins / len(closed) * 100
-
-        h1, h2, h3 = st.columns(3)
-        h1.metric("Geschlossene Trades", len(closed))
-        h2.metric("Gewinnquote", f"{winrate:.1f} %")
-        h3.metric("Verlust-Trades", losses)
-
-# ------------------------------------------------------------
-# Sicherheitshinweise
-# ------------------------------------------------------------
-
-st.divider()
 st.caption(
-    "NeuroTrade v8.0 ist eine experimentelle Paper-Trading-Anwendung. "
-    "Die Signale sind keine Gewinn- oder Verlustgarantie. "
-    "Kurse können verzögert, unvollständig oder nicht verfügbar sein. "
-    "Die App führt ausschließlich virtuelle Transaktionen aus."
+    "NeuroTrade v9.0 · Paper Trading · Keine echten Börsenorders. "
+    "Kursdaten, Symbole und API-Verfügbarkeit hängen vom Datenanbieter ab."
 )
